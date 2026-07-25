@@ -41,6 +41,8 @@ class Neo4jToCSVExtractor:
         self.tenants = []
         self.node_property_types = defaultdict(dict)
         self.relationship_property_types = defaultdict(dict)
+        self.vector_node_properties = defaultdict(set)
+        self.vector_relationship_properties = defaultdict(set)
         
         try:
             self.driver = GraphDatabase.driver(uri, auth=(username, password))
@@ -56,6 +58,9 @@ class Neo4jToCSVExtractor:
             # Discover tenants if multi-tenant mode is enabled
             if self.tenant_mode:
                 self._discover_tenants()
+            
+            self._collect_vector_index_hints()
+            self._collect_vector_value_hints()
             
             print("✅ Successfully connected to Neo4j!")
             
@@ -222,6 +227,148 @@ class Neo4jToCSVExtractor:
         if merged_type:
             property_type_map[property_name] = merged_type
 
+    def _record_explicit_property_type(self, property_type_map: Dict[str, str], property_name: str, property_type: str):
+        """Record a fixed property type that should override inferred type (e.g. vector hints)."""
+        if not property_name or not property_type:
+            return
+        property_type_map[property_name] = property_type
+
+    @staticmethod
+    def _is_numeric_scalar(value: Any) -> bool:
+        """Check whether a value is a numeric scalar (bool excluded)."""
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+    def _is_numeric_vector_candidate(self, value: Any) -> bool:
+        """Heuristic: numeric arrays with at least 128 elements are vector candidates."""
+        if not isinstance(value, list):
+            return False
+        if len(value) < 128:
+            return False
+        return all(self._is_numeric_scalar(item) for item in value)
+
+    def _collect_vector_index_hints(self):
+        """Infer vector-typed properties from Neo4j index metadata."""
+        try:
+            indexes = self.get_indexes()
+        except Exception as e:
+            print(f"⚠️ Could not inspect indexes for vector hints: {e}")
+            return
+
+        for index in indexes:
+            index_type = str(index.get('type', '')).upper()
+            provider = index.get('provider', {})
+            provider_hint = ""
+            if isinstance(provider, dict):
+                provider_hint = " ".join(
+                    str(provider.get(key, "")) for key in ("key", "name", "type", "provider")
+                ).upper()
+            elif provider:
+                provider_hint = str(provider).upper()
+
+            if "VECTOR" not in index_type and "VECTOR" not in provider_hint:
+                continue
+
+            entity_type = str(index.get('entity_type', 'NODE')).upper()
+            labels_or_types = index.get('labels', []) or []
+            properties = index.get('properties', []) or []
+
+            if not isinstance(labels_or_types, list):
+                labels_or_types = [labels_or_types]
+            if not isinstance(properties, list):
+                properties = [properties]
+
+            for label_or_type in labels_or_types:
+                for prop in properties:
+                    if not label_or_type or not prop:
+                        continue
+                    label_or_type = str(label_or_type)
+                    prop = str(prop)
+                    if entity_type == 'RELATIONSHIP':
+                        self.vector_relationship_properties[label_or_type].add(prop)
+                    else:
+                        self.vector_node_properties[label_or_type].add(prop)
+
+        node_hints = sum(len(props) for props in self.vector_node_properties.values())
+        rel_hints = sum(len(props) for props in self.vector_relationship_properties.values())
+        total_hints = node_hints + rel_hints
+        if total_hints > 0:
+            print(
+                f"🔎 Inferred {total_hints} vector property hint(s) from Neo4j indexes "
+                f"(nodes={node_hints}, relationships={rel_hints})"
+            )
+
+    def _collect_vector_value_hints(self, sample_size: int = 1000):
+        """Fallback: infer vector properties from sampled numeric-list values."""
+        inferred_nodes = 0
+        inferred_relationships = 0
+
+        try:
+            node_labels = self.get_node_labels()
+        except Exception as e:
+            print(f"⚠️ Could not inspect node labels for vector value hints: {e}")
+            node_labels = []
+
+        if node_labels:
+            with self.driver.session(database=self.database) as session:
+                for label in node_labels:
+                    try:
+                        query = f"""
+                        MATCH (n:{label})
+                        RETURN n
+                        LIMIT {sample_size}
+                        """
+                        for record in session.run(query):
+                            node_data = dict(record['n'])
+                            for prop, value in node_data.items():
+                                if not self._is_numeric_vector_candidate(value):
+                                    continue
+                                if prop in self.vector_node_properties[label]:
+                                    continue
+                                self.vector_node_properties[label].add(prop)
+                                inferred_nodes += 1
+                    except Exception as e:
+                        print(f"⚠️ Failed vector value hint scan for label '{label}': {e}")
+
+        try:
+            rel_types = self.get_relationship_types()
+        except Exception as e:
+            print(f"⚠️ Could not inspect relationship types for vector value hints: {e}")
+            rel_types = []
+
+        if rel_types:
+            with self.driver.session(database=self.database) as session:
+                for rel_type in rel_types:
+                    try:
+                        query = f"""
+                        MATCH ()-[r:{rel_type}]->()
+                        RETURN r
+                        LIMIT {sample_size}
+                        """
+                        for record in session.run(query):
+                            rel_data = dict(record['r'])
+                            for prop, value in rel_data.items():
+                                if not self._is_numeric_vector_candidate(value):
+                                    continue
+                                if prop in self.vector_relationship_properties[rel_type]:
+                                    continue
+                                self.vector_relationship_properties[rel_type].add(prop)
+                                inferred_relationships += 1
+                    except Exception as e:
+                        print(f"⚠️ Failed vector value hint scan for relationship '{rel_type}': {e}")
+
+        total_hints = inferred_nodes + inferred_relationships
+        if total_hints > 0:
+            print(
+                f"🔎 Inferred {total_hints} additional vector property hint(s) from sampled values "
+                f"(nodes={inferred_nodes}, relationships={inferred_relationships})"
+            )
+
+    def _is_vector_node_property(self, label: str, property_name: str) -> bool:
+        return property_name in self.vector_node_properties.get(label, set())
+
+    def _is_vector_relationship_property(self, rel_type: str, property_name: str) -> bool:
+        return property_name in self.vector_relationship_properties.get(rel_type, set())
+
     def write_type_schema(self) -> str:
         """Write inferred property types to JSON sidecar file for the loader."""
         schema_file = os.path.join(self.output_dir, "property_types.json")
@@ -306,7 +453,8 @@ class Neo4jToCSVExtractor:
                         'entity_type': record.get('entityType', 'NODE'),
                         'labels': record.get('labelsOrTypes', []),
                         'properties': record.get('properties', []),
-                        'provider': record.get('provider', {})
+                        'provider': record.get('provider', {}),
+                        'options': record.get('options', {})
                     }
                     indexes.append(index_info)
             except Exception as e:
@@ -324,7 +472,8 @@ class Neo4jToCSVExtractor:
                             'entity_type': 'NODE',  # Legacy indexes are typically node indexes
                             'labels': record.get('tokenNames', []),
                             'properties': record.get('properties', []),
-                            'provider': record.get('provider', {})
+                            'provider': record.get('provider', {}),
+                            'options': record.get('options', record.get('indexConfig', {}))
                         }
                         indexes.append(index_info)
                 except Exception as e2:
@@ -388,7 +537,7 @@ class Neo4jToCSVExtractor:
         
         with open(csv_filename, 'w', newline='', encoding='utf-8') as csvfile:
             headers = ['name', 'type', 'state', 'population_percent', 'uniqueness', 
-                      'entity_type', 'labels', 'properties', 'provider']
+                      'entity_type', 'labels', 'properties', 'provider', 'options']
             writer = csv.DictWriter(csvfile, fieldnames=headers)
             writer.writeheader()
             
@@ -412,7 +561,8 @@ class Neo4jToCSVExtractor:
                     'entity_type': index.get('entity_type', ''),
                     'labels': ';'.join(labels),
                     'properties': ';'.join(properties),
-                    'provider': json.dumps(index.get('provider', {}))
+                    'provider': json.dumps(index.get('provider', {})),
+                    'options': json.dumps(index.get('options', {}))
                 }
                 writer.writerow(row)
         
@@ -588,6 +738,11 @@ class Neo4jToCSVExtractor:
         
         # Get properties for this label
         properties = sorted(list(self.get_node_properties(label)))
+        hinted_vector_props = sorted(self.vector_node_properties.get(label, set()))
+        for vector_prop in hinted_vector_props:
+            if vector_prop not in properties:
+                properties.append(vector_prop)
+        properties = sorted(properties)
         
         # Filter out tenant property if in multi-tenant mode
         if tenant and self.tenant_mode == 'property' and self.tenant_filter_key:
@@ -603,6 +758,12 @@ class Neo4jToCSVExtractor:
             for prop in properties:
                 mapped_prop = self.config['property_mappings'].get(label, {}).get(prop, prop)
                 mapped_properties.append(mapped_prop)
+                if self._is_vector_node_property(label, prop):
+                    self._record_explicit_property_type(
+                        self.node_property_types[label],
+                        mapped_prop,
+                        'vector',
+                    )
             
             # CSV headers: id, labels, and all mapped properties
             headers = ['id', 'labels'] + mapped_properties
@@ -650,11 +811,18 @@ class Neo4jToCSVExtractor:
                             # Transform data if necessary
                             transformation = self.config['data_transformations'].get(label, {}).get(prop)
                             if transformation:
-                                original_value = value
+                                pre_transform_value = value
                                 value = self._apply_transformation(value, transformation)
-                                if original_value != value:
-                                    print(f"  🔄 Transformed {label}.{prop}: '{original_value}' -> '{value}'")
-                            self._record_property_type(self.node_property_types[label], mapped_prop, value)
+                                if pre_transform_value != value:
+                                    print(f"  🔄 Transformed {label}.{prop}: '{pre_transform_value}' -> '{value}'")
+                            if self._is_vector_node_property(label, prop):
+                                self._record_explicit_property_type(
+                                    self.node_property_types[label],
+                                    mapped_prop,
+                                    'vector',
+                                )
+                            else:
+                                self._record_property_type(self.node_property_types[label], mapped_prop, value)
                             
                             row[mapped_prop] = str(value) if value is not None else ''
                         
@@ -762,6 +930,11 @@ class Neo4jToCSVExtractor:
         
         # Get properties for this relationship type
         properties = sorted(list(self.get_relationship_properties(rel_type)))
+        hinted_vector_props = sorted(self.vector_relationship_properties.get(rel_type, set()))
+        for vector_prop in hinted_vector_props:
+            if vector_prop not in properties:
+                properties.append(vector_prop)
+        properties = sorted(properties)
         
         # Filter out tenant property if in multi-tenant mode
         if tenant and self.tenant_mode == 'property' and self.tenant_filter_key:
@@ -777,6 +950,12 @@ class Neo4jToCSVExtractor:
             for prop in properties:
                 mapped_prop = self.config['relationship_property_mappings'].get(rel_type, {}).get(prop, prop)
                 mapped_properties.append(mapped_prop)
+                if self._is_vector_relationship_property(rel_type, prop):
+                    self._record_explicit_property_type(
+                        self.relationship_property_types[rel_type],
+                        mapped_prop,
+                        'vector',
+                    )
             
             # CSV headers: source, target, type, and all mapped properties
             headers = ['source', 'source_label', 'target', 'target_label', 'type'] + mapped_properties
@@ -830,7 +1009,14 @@ class Neo4jToCSVExtractor:
                             mapped_prop = self.config['relationship_property_mappings'].get(rel_type, {}).get(prop, prop)
                             
                             # Transform data if necessary (could add transformation for relationships too)
-                            self._record_property_type(self.relationship_property_types[rel_type], mapped_prop, value)
+                            if self._is_vector_relationship_property(rel_type, prop):
+                                self._record_explicit_property_type(
+                                    self.relationship_property_types[rel_type],
+                                    mapped_prop,
+                                    'vector',
+                                )
+                            else:
+                                self._record_property_type(self.relationship_property_types[rel_type], mapped_prop, value)
                             row[mapped_prop] = str(value) if value is not None else ''
                         
                         writer.writerow(row)
