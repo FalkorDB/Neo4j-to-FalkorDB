@@ -210,6 +210,19 @@ class FalkorDBCSVLoader:
             except (TypeError, ValueError):
                 return None
         return vector
+    @staticmethod
+    def _looks_like_vector_property_name(property_name: Optional[str]) -> bool:
+        if not isinstance(property_name, str):
+            return False
+        normalized = property_name.strip().lower()
+        if not normalized:
+            return False
+        return (
+            normalized == 'embedding'
+            or normalized == 'document_embedding'
+            or normalized.endswith('_embedding')
+            or normalized.startswith('embedding_')
+        )
 
     def _parse_vector_literal(self, value: Any) -> Any:
         """Parse serialized vector values (e.g. 1;2;3 or [1,2,3]) into float arrays."""
@@ -241,8 +254,28 @@ class FalkorDBCSVLoader:
         items = [part.strip() for part in text.split(delimiter)]
         parsed_vector = self._to_float_vector(items)
         return parsed_vector if parsed_vector is not None else value
+    @staticmethod
+    def _parse_list_literal(value: Any) -> Any:
+        """Parse JSON list literals while leaving non-list values untouched."""
+        if isinstance(value, list):
+            return value
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if not text or not (text.startswith('[') and text.endswith(']')):
+            return value
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return value
+        return parsed if isinstance(parsed, list) else value
 
-    def _coerce_scalar(self, value: str, declared_type: Optional[str] = None) -> Any:
+    def _coerce_scalar(
+        self,
+        value: str,
+        declared_type: Optional[str] = None,
+        property_name: Optional[str] = None,
+    ) -> Any:
         """Coerce CSV value using declared type when available, with safe fallback."""
         if value is None or value == '':
             return None
@@ -266,8 +299,17 @@ class FalkorDBCSVLoader:
             if lowered in ('false', '0'):
                 return False
             return value
+        if normalized_type == 'list':
+            return self._parse_list_literal(value)
         if normalized_type == 'vector':
             return self._parse_vector_literal(value)
+
+        parsed_vector = self._parse_vector_literal(value)
+        if isinstance(parsed_vector, list):
+            if self._looks_like_vector_property_name(property_name):
+                return parsed_vector
+            if isinstance(value, str) and ';' in value:
+                return parsed_vector
 
         # Backward-compatible fallback when schema is unavailable.
         if self._is_integer_literal(value):
@@ -494,7 +536,7 @@ class FalkorDBCSVLoader:
             key_literal = self._escape_cypher_string_literal(property_name)
             property_identifier = self._escape_cypher_identifier(property_name)
             clauses.append(
-                f"FOREACH (_ IN CASE WHEN {map_expression}['{key_literal}'] IS NULL THEN [] ELSE [1] END | "
+                f"FOREACH (_ IN CASE WHEN {map_expression}['{key_literal}'] IS NULL OR size({map_expression}['{key_literal}']) = 0 THEN [] ELSE [1] END | "
                 f"SET {entity_alias}.{property_identifier} = vecf32({map_expression}['{key_literal}']))"
             )
         return ' '.join(clauses)
@@ -779,7 +821,13 @@ class FalkorDBCSVLoader:
                         continue
                     if value:
                         declared_type = node_property_types.get(key)
-                        properties[key] = self._coerce_scalar(value, declared_type)
+                        coerced_value = self._coerce_scalar(value, declared_type, key)
+                        properties[key] = coerced_value
+                        if isinstance(coerced_value, list) and (
+                            self._is_vector_declared_type(declared_type)
+                            or self._looks_like_vector_property_name(key)
+                        ):
+                            vector_property_keys.add(key)
                     else:
                         properties[key] = None
 
@@ -892,7 +940,13 @@ class FalkorDBCSVLoader:
                             clean_key = parts[0]
 
                     declared_type = relationship_property_types.get(key) or relationship_property_types.get(clean_key)
-                    properties[clean_key] = self._coerce_scalar(value, declared_type)
+                    coerced_value = self._coerce_scalar(value, declared_type, clean_key)
+                    properties[clean_key] = coerced_value
+                    if isinstance(coerced_value, list) and (
+                        self._is_vector_declared_type(declared_type)
+                        or self._looks_like_vector_property_name(clean_key)
+                    ):
+                        vector_property_keys.add(clean_key)
 
                 if i == 0 and j < 3:
                     print(f"    Record {j+1}: source_label={source_label}, target_label={target_label}")
