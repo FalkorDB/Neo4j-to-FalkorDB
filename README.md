@@ -104,6 +104,20 @@ Edge files use filesystem-safe names when needed, while the real type is preserv
 Edges are loaded by matching endpoint `id` values (not a single source/target label), so
 multi-label endpoints remain connected.
 
+### Node `id` property (join key)
+Migration does **not** use Neo4j's deprecated internal `id()`. Instead:
+1. Each node export id comes from the node property configured by `node_id_property` (default `id`)
+2. If that property is missing on a node, `elementId(n)` is used as fallback
+3. The loader creates `CREATE INDEX ON :Label(id)` for every label before loading edges
+4. Edge creation matches endpoints with `MATCH (a {id: ...}), (b {id: ...})`
+
+Configure in `migrate_config.json`:
+```json
+{
+  "node_id_property": "id"
+}
+```
+
 ## Vector migration behavior
 Vector behavior is intentionally deterministic:
 

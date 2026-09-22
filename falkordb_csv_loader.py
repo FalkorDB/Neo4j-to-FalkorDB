@@ -1146,12 +1146,12 @@ class FalkorDBCSVLoader:
         
         # Create indexes and constraints first (for better performance)
         print("\n🗼️ Setting up database schema...")
-        self.create_id_indexes_for_all_labels()  # Create ID indexes first for better performance
+        self.create_id_indexes_for_all_labels()  # CREATE INDEX ON :Label(id); required before edge MATCH by id
         self.create_indexes_from_csv()
         self.create_supporting_indexes_for_constraints()
         self.create_constraints_from_csv()
         
-        # Load nodes first
+        # Load nodes first (populate id property), then edges MATCH endpoints by id
         nodes_start_time = datetime.now()
         print(f"\n[{nodes_start_time.strftime('%Y-%m-%d %H:%M:%S')}] 📥 Loading nodes...")
         for node_file in node_files:

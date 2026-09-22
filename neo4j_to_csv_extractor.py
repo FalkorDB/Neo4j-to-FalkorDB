@@ -72,6 +72,9 @@ class Neo4jToCSVExtractor:
         self.relationship_property_types = defaultdict(dict)
         self.vector_node_properties = defaultdict(set)
         self.vector_relationship_properties = defaultdict(set)
+        # elementId(n) -> export id used in CSV/FalkorDB (from node id property or fallback)
+        self._export_id_by_element_id: Dict[str, Any] = {}
+        self.node_id_property = str(self.config.get("node_id_property") or "id")
         
         try:
             self.driver = GraphDatabase.driver(uri, auth=(username, password))
@@ -127,7 +130,10 @@ class Neo4jToCSVExtractor:
             "excluded_labels": [],
             "excluded_relationships": [],
             "excluded_properties": {},
-            "data_transformations": {}
+            "data_transformations": {},
+            # Node join key used in CSV id column + FalkorDB indexes/edge matching.
+            # Prefer this node property; if missing, fall back to elementId(n) (never id(n)).
+            "node_id_property": "id",
         }
         
         if not config_file:
@@ -785,7 +791,58 @@ class Neo4jToCSVExtractor:
             excluded |= set(self.config.get('excluded_properties', {}).get(label, []))
         if self.tenant_mode == 'property' and self.tenant_filter_key:
             excluded.add(self.tenant_filter_key)
+        # Join key is emitted as the dedicated CSV "id" column (and indexed in FalkorDB).
+        excluded.add(self.node_id_property)
         return sorted(prop for prop in props if prop not in excluded)
+
+
+    def _cypher_node_id_expr(self, node_alias: str = "n") -> str:
+        """Cypher expression for stable export id without deprecated id()."""
+        prop = self.node_id_property
+        prop_lit = str(prop).replace("\\", "\\\\").replace("'", "\\'")
+        # Prefer explicit property when present on the node; otherwise elementId.
+        # Use keys() membership to avoid Neo4j UnknownPropertyKeyWarning when the
+        # configured id property has never been stored in the database.
+        return (
+            f"CASE WHEN '{prop_lit}' IN keys({node_alias}) "
+            f"THEN {node_alias}.{escape_cypher_ident(prop)} "
+            f"ELSE elementId({node_alias}) END"
+        )
+
+    def _normalize_export_id(self, value: Any) -> Any:
+        """Normalize export ids for CSV + loader consistency."""
+        if value is None:
+            return None
+        # neo4j temporal/spatial unlikely for ids; keep primitives
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            # Keep ints clean (avoid 1.0)
+            if isinstance(value, float) and value.is_integer():
+                return int(value)
+            return value
+        return str(value)
+
+    def _resolve_export_id_from_node_data(self, node_data: Dict[str, Any], element_id: str) -> Any:
+        """Resolve CSV/FalkorDB id from node property, else elementId fallback."""
+        prop = self.node_id_property
+        if prop in node_data and node_data[prop] is not None and node_data[prop] != "":
+            export_id = self._normalize_export_id(node_data[prop])
+        else:
+            export_id = self._normalize_export_id(element_id)
+        self._export_id_by_element_id[str(element_id)] = export_id
+        return export_id
+
+    def _lookup_export_id(self, element_id: str, node_data: Optional[Dict[str, Any]] = None) -> Any:
+        key = str(element_id)
+        if key in self._export_id_by_element_id:
+            return self._export_id_by_element_id[key]
+        if node_data is not None:
+            return self._resolve_export_id_from_node_data(node_data, element_id)
+        # Last resort: use element id string
+        export_id = self._normalize_export_id(element_id)
+        self._export_id_by_element_id[key] = export_id
+        return export_id
 
     def extract_unique_nodes(self, batch_size: int = 1000, tenant: Optional[str] = None) -> List[str]:
         """Extract each Neo4j node exactly once, preserving the full multi-label set.
@@ -856,11 +913,12 @@ class Neo4jToCSVExtractor:
                         match_clause = "MATCH (n)"
                         where_clause = tenant_filter
 
+                    id_expr = self._cypher_node_id_expr('n')
                     query = f"""
                     {match_clause}
                     {where_clause}
-                    RETURN id(n) as node_id, labels(n) as labels, n
-                    ORDER BY id(n)
+                    RETURN elementId(n) as element_id, {id_expr} as node_id, labels(n) as labels, n
+                    ORDER BY elementId(n)
                     SKIP {skip} LIMIT {batch_size}
                     """
                     result = session.run(query)
@@ -869,7 +927,13 @@ class Neo4jToCSVExtractor:
                         break
 
                     for record in records:
-                        node_id = record['node_id']
+                        element_id = record['element_id']
+                        node_data_preview = dict(record['n'])
+                        node_id = self._resolve_export_id_from_node_data(node_data_preview, element_id)
+                        # Prefer coalesced value from query when present
+                        if record.get('node_id') is not None:
+                            node_id = self._normalize_export_id(record['node_id'])
+                            self._export_id_by_element_id[str(element_id)] = node_id
                         if node_id in seen_ids:
                             skipped_duplicate += 1
                             continue
@@ -960,6 +1024,7 @@ class Neo4jToCSVExtractor:
         properties = sorted(properties)
         if tenant and self.tenant_mode == 'property' and self.tenant_filter_key:
             properties = [p for p in properties if p != self.tenant_filter_key]
+        properties = [p for p in properties if p != self.node_id_property]
         output_dir = self._get_tenant_dir(tenant) if tenant else self.output_dir
         file_key = safe_filename_component(label)
         csv_filename = os.path.join(output_dir, f"nodes_{file_key}.csv")
@@ -981,11 +1046,12 @@ class Neo4jToCSVExtractor:
                 while True:
                     tenant_filter = self._get_tenant_filter_clause(tenant)
                     label_ident = escape_cypher_ident(label)
+                    id_expr = self._cypher_node_id_expr('n')
                     query = f"""
                     MATCH (n:{label_ident})
                     {tenant_filter}
-                    RETURN id(n) as node_id, labels(n) as labels, n
-                    ORDER BY id(n)
+                    RETURN elementId(n) as element_id, {id_expr} as node_id, labels(n) as labels, n
+                    ORDER BY elementId(n)
                     SKIP {skip} LIMIT {batch_size}
                     """
                     result = session.run(query)
@@ -994,12 +1060,14 @@ class Neo4jToCSVExtractor:
                         break
                     for record in records:
                         node_data = dict(record['n'])
+                        export_id = self._normalize_export_id(record['node_id'])
+                        self._export_id_by_element_id[str(record['element_id'])] = export_id
                         raw_labels = [str(lbl) for lbl in (record['labels'] or [])]
                         mapped_labels = [
                             self.config.get('label_mappings', {}).get(lbl, lbl) for lbl in raw_labels
                         ]
                         row = {
-                            'id': record['node_id'],
+                            'id': export_id,
                             'labels': ':'.join(mapped_labels) if mapped_labels else label,
                         }
                         for prop in properties:
@@ -1175,13 +1243,20 @@ class Neo4jToCSVExtractor:
                     else:
                         tenant_filter = ""
 
+                    source_id_expr = self._cypher_node_id_expr('a')
+                    target_id_expr = self._cypher_node_id_expr('b')
                     query = f"""
                     MATCH (a)-[r:{rel_ident}]->(b)
                     {tenant_filter}
-                    RETURN id(a) as source_id, labels(a) as source_label,
-                           id(b) as target_id, labels(b) as target_label,
-                           type(r) as rel_type, r
-                    ORDER BY id(r)
+                    RETURN elementId(a) as source_element_id,
+                           {source_id_expr} as source_id,
+                           labels(a) as source_label,
+                           elementId(b) as target_element_id,
+                           {target_id_expr} as target_id,
+                           labels(b) as target_label,
+                           type(r) as rel_type,
+                           r
+                    ORDER BY elementId(r)
                     SKIP {skip} LIMIT {batch_size}
                     """
 
@@ -1206,10 +1281,14 @@ class Neo4jToCSVExtractor:
                         target_labels = [
                             self.config.get('label_mappings', {}).get(lbl, lbl) for lbl in target_labels
                         ]
+                        source_export_id = self._normalize_export_id(record['source_id'])
+                        target_export_id = self._normalize_export_id(record['target_id'])
+                        self._export_id_by_element_id[str(record['source_element_id'])] = source_export_id
+                        self._export_id_by_element_id[str(record['target_element_id'])] = target_export_id
                         row = {
-                            'source': record['source_id'],
+                            'source': source_export_id,
                             'source_label': ':'.join(source_labels),
-                            'target': record['target_id'],
+                            'target': target_export_id,
                             'target_label': ':'.join(target_labels),
                             'type': mapped_rel_type,
                         }
@@ -1282,8 +1361,9 @@ class Neo4jToCSVExtractor:
                 f.write(f"""
 // {os.path.basename(node_file)}
 // Multi-label aware load: labels column is colon-separated (e.g. Person:Actor)
+// Ensure indexes on :Label(id) exist before edges (see create_indexes_falkordb.cypher / loader)
 LOAD CSV WITH HEADERS FROM 'file:///{os.path.basename(node_file)}' AS row
-MERGE (n {{id: toInteger(row.id)}})
+MERGE (n {{id: row.id}})
 SET n += row
 REMOVE n.labels;
 // NOTE: FalkorDB/Cypher loaders that support dynamic labels should SET labels from row.labels.
@@ -1308,8 +1388,8 @@ REMOVE n.labels;
                             f.write(f"""
 LOAD CSV WITH HEADERS FROM 'file:///{os.path.basename(edge_file)}' AS row
 // Match endpoints by stable migrated id (multi-label safe)
-MATCH (a {{id: toInteger(row.source)}})
-MATCH (b {{id: toInteger(row.target)}})
+MATCH (a {{id: row.source}})
+MATCH (b {{id: row.target}})
 MERGE (a)-[r:{rel_type}]->(b)
 SET r += row
 REMOVE r.source, r.source_label, r.target, r.target_label, r.type;
@@ -1319,8 +1399,8 @@ REMOVE r.source, r.source_label, r.target, r.target_label, r.type;
                             # Fallback to generic approach without labels
                             f.write(f"""
 LOAD CSV WITH HEADERS FROM 'file:///{os.path.basename(edge_file)}' AS row
-MATCH (a {{id: toInteger(row.source)}})
-MATCH (b {{id: toInteger(row.target)}})
+MATCH (a {{id: row.source}})
+MATCH (b {{id: row.target}})
 MERGE (a)-[r:{rel_type}]->(b)
 SET r += row
 REMOVE r.source, r.target, r.type;
@@ -1331,8 +1411,8 @@ REMOVE r.source, r.target, r.type;
                     # Fallback to generic approach without labels
                     f.write(f"""
 LOAD CSV WITH HEADERS FROM 'file:///{os.path.basename(edge_file)}' AS row
-MATCH (a {{id: toInteger(row.source)}})
-MATCH (b {{id: toInteger(row.target)}})
+MATCH (a {{id: row.source}})
+MATCH (b {{id: row.target}})
 MERGE (a)-[r:{rel_type}]->(b)
 SET r += row
 REMOVE r.source, r.target, r.type;
@@ -1368,7 +1448,8 @@ REMOVE r.source, r.target, r.type;
             "excluded_labels": [],
             "excluded_relationships": [],
             "excluded_properties": {},
-            "data_transformations": {}
+            "data_transformations": {},
+            "node_id_property": "id"
         }
         
         # Analyze properties for each label

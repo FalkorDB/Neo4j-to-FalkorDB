@@ -84,5 +84,49 @@ class LoaderParsingTests(unittest.TestCase):
         self.assertEqual(loader._resolve_relationship_type(path, [{}]), 'MAPPED')
 
 
+
+
+class ExportIdHelperTests(unittest.TestCase):
+    def test_no_deprecated_id_function_in_extractor_source(self):
+        source = (ROOT / 'neo4j_to_csv_extractor.py').read_text()
+        # Allow comments mentioning id(n), but no live Cypher id(alias) calls.
+        import re
+        offenders = []
+        for i, line in enumerate(source.splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith('#'):
+                continue
+            if re.search(r'\bid\(\s*[a-zA-Z_][a-zA-Z0-9_]*\s*\)', line):
+                offenders.append(f'{i}:{stripped}')
+        self.assertEqual(offenders, [], f'deprecated id() still used: {offenders}')
+
+    def test_cypher_node_id_expr_uses_property_and_element_id(self):
+        # Build a bare instance without connecting
+        from neo4j_to_csv_extractor import Neo4jToCSVExtractor
+        obj = object.__new__(Neo4jToCSVExtractor)
+        obj.node_id_property = 'id'
+        obj._export_id_by_element_id = {}
+        expr = Neo4jToCSVExtractor._cypher_node_id_expr(obj, 'n')
+        self.assertIn('CASE WHEN', expr)
+        self.assertIn('elementId(n)', expr)
+        self.assertIn("IN keys(n)", expr)
+        self.assertIn('n.`id`', expr)
+        self.assertNotIn('id(n)', expr)
+
+    def test_resolve_export_id_prefers_property(self):
+        from neo4j_to_csv_extractor import Neo4jToCSVExtractor
+        obj = object.__new__(Neo4jToCSVExtractor)
+        obj.node_id_property = 'id'
+        obj._export_id_by_element_id = {}
+        export_id = Neo4jToCSVExtractor._resolve_export_id_from_node_data(
+            obj, {'id': 42, 'name': 'x'}, '4:abc:1'
+        )
+        self.assertEqual(export_id, 42)
+        export_id2 = Neo4jToCSVExtractor._resolve_export_id_from_node_data(
+            obj, {'name': 'x'}, '4:abc:2'
+        )
+        self.assertEqual(export_id2, '4:abc:2')
+
+
 if __name__ == '__main__':
     unittest.main()
