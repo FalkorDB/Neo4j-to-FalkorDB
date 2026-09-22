@@ -8,6 +8,7 @@ Optional: can provision a Redis ACL user for accessing the migrated graph(s).
 """
 
 import os
+import re
 import csv
 import json
 import argparse
@@ -566,28 +567,46 @@ class FalkorDBCSVLoader:
         csv_files = os.listdir(self.csv_dir)
         node_files = [f for f in csv_files if f.startswith('nodes_') and f.endswith('.csv')]
         
-        created_count = 0
-        
+        labels = set()
         for node_file in node_files:
-            # Extract label from filename (preserve original case)
-            raw_label = node_file.replace('nodes_', '').replace('.csv', '')
-            # Sanitize label: replace colons and other invalid characters with underscores
-            label = raw_label.replace(':', '_')
-            
+            file_path = os.path.join(self.csv_dir, node_file)
+            # Prefer labels column (supports multi-label nodes); fall back to filename tokens.
             try:
-                # Create index on id property for this label
-                query = f"CREATE INDEX ON :{label}(id)"
+                with open(file_path, 'r', encoding='utf-8') as handle:
+                    reader = csv.DictReader(handle)
+                    for i, row in enumerate(reader):
+                        raw = (row.get('labels') or '').strip()
+                        if raw:
+                            for label in raw.split(':'):
+                                label = label.strip()
+                                if label:
+                                    labels.add(label)
+                        if i >= 50:
+                            break
+            except Exception:
+                pass
+            raw_label = node_file.replace('nodes_', '').replace('.csv', '')
+            for part in raw_label.replace('__', ':').split(':'):
+                part = part.strip()
+                if part and not re.fullmatch(r'[0-9a-fA-F]{8,10}', part):
+                    labels.add(part)
+
+        # Also create a generic index-free path is not available; ensure each concrete label is indexed.
+        created_count = 0
+        for label in sorted(labels):
+            # Labels may contain special characters; escape them.
+            label_ident = self._escape_cypher_identifier(label)
+            try:
+                query = f"CREATE INDEX ON :{label_ident}(id)"
                 print(f"  Creating ID index: {query}")
                 self._graph_query(
                     query,
                     phase=f"schema:id-index:{label}",
                 )
                 created_count += 1
-                
             except Exception as e:
                 error_msg = str(e).lower()
                 if any(keyword in error_msg for keyword in ['already exists', 'equivalent', 'already indexed', 'index exists']):
-                    # Silently skip - index already exists, which is what we want
                     pass
                 else:
                     print(f"  ❌ Error creating ID index on {label}.id: {e}")
@@ -779,107 +798,152 @@ class FalkorDBCSVLoader:
         if skipped_count > 0:
             print(f"⚠️ Skipped {skipped_count} constraints")
     
+
+    def _parse_labels_field(self, raw_labels: str, fallback_label: str = '') -> List[str]:
+        """Parse colon-separated multi-label field into concrete labels."""
+        labels = []
+        for part in str(raw_labels or '').split(':'):
+            label = part.strip()
+            if label and label not in labels:
+                labels.append(label)
+        if not labels and fallback_label:
+            # Filename may encode multi-label as LabelA__LabelB
+            for part in fallback_label.replace('__', ':').split(':'):
+                label = part.strip()
+                # Drop trailing hash suffixes produced by safe_filename_component when present
+                if re.search(r'_[0-9a-fA-F]{8,10}$', label):
+                    maybe = re.sub(r'_[0-9a-fA-F]{8,10}$', '', label)
+                    if maybe:
+                        label = maybe
+                if label and label not in labels:
+                    labels.append(label)
+        return labels or ['Node']
+
     def load_nodes_batch(self, file_path: str, batch_size: int = 5000):
-        """Load nodes from CSV file in batches"""
+        """Load nodes from CSV file in batches (multi-label aware)."""
         start_time = datetime.now()
         print(f"[{start_time.strftime('%Y-%m-%d %H:%M:%S')}] Loading nodes from {file_path}...")
         
-        # Extract label from filename (preserve original case)
         filename = os.path.basename(file_path)
         raw_label = filename.replace('nodes_', '').replace('.csv', '')
-        node_property_types = self.node_type_schema.get(raw_label, {})
-        vector_property_keys = {
-            property_name
-            for property_name, declared_type in node_property_types.items()
-            if self._is_vector_declared_type(declared_type)
-        }
-        # Sanitize label: replace colons and other invalid characters with underscores
-        label = raw_label.replace(':', '_')
-        
         rows = self.read_csv_file(file_path)
         if not rows:
             return
         
-        # Debug: show CSV headers
         if rows:
             print(f"  CSV headers: {list(rows[0].keys())}")
         
         total_loaded = 0
         
-        # Process in batches
         for i in range(0, len(rows), batch_size):
             batch_start_time = datetime.now()
             batch = rows[i:i + batch_size]
 
-            # Build batch payload and debug preview for first records
-            batch_data = []
+            # Group rows by exact multi-label set so each UNWIND query can use a fixed label pattern.
+            grouped = {}
             for j, row in enumerate(batch):
                 node_id = row.get('id', '')
+                if node_id == '' or node_id is None:
+                    continue
+                label_list = self._parse_labels_field(row.get('labels', ''), raw_label)
+                label_key = tuple(label_list)
+
                 properties = {}
+                vector_property_keys = set()
                 for key, value in row.items():
-                    if key in ['id', 'labels']:
+                    if key in ('id', 'labels') or value == '':
                         continue
-                    if value:
-                        declared_type = node_property_types.get(key)
-                        coerced_value = self._coerce_scalar(value, declared_type, key)
-                        properties[key] = coerced_value
-                        if isinstance(coerced_value, list) and (
-                            self._is_vector_declared_type(declared_type)
-                            or self._looks_like_vector_property_name(key)
-                        ):
-                            vector_property_keys.add(key)
-                    else:
-                        properties[key] = None
+                    clean_key = key
+                    if ':' in key:
+                        parts = key.split(':')
+                        if len(parts) == 2 and parts[0] == parts[1]:
+                            clean_key = parts[0]
+                    # Prefer schema from any label on the node
+                    declared_type = None
+                    for label in label_list:
+                        declared_type = self.node_type_schema.get(label, {}).get(clean_key)
+                        if declared_type:
+                            break
+                    if declared_type is None:
+                        declared_type = self.node_type_schema.get(raw_label, {}).get(clean_key)
+                    coerced_value = self._coerce_scalar(value, declared_type, clean_key)
+                    properties[clean_key] = coerced_value
+                    if isinstance(coerced_value, list) and (
+                        self._is_vector_declared_type(declared_type)
+                        or self._looks_like_vector_property_name(clean_key)
+                    ):
+                        vector_property_keys.add(clean_key)
 
                 if i == 0 and j < 3:
-                    print(f"    Record {j+1}: properties = {properties}")
+                    print(f"    Record {j+1}: labels={label_list}, id={node_id}")
 
-                node_id_value = self._coerce_identifier(node_id)
-                batch_data.append({'id': node_id_value, 'props': properties})
+                grouped.setdefault(label_key, {'rows': [], 'vector_keys': set()})
+                grouped[label_key]['rows'].append({
+                    'id': self._coerce_identifier(str(node_id)),
+                    'props': properties,
+                })
+                grouped[label_key]['vector_keys'] |= vector_property_keys
 
-            if not batch_data:
-                continue
-
-            vector_set_clause = self._build_vector_set_clauses('n', 'row.props', vector_property_keys)
-            fallback_vector_set_clause = self._build_vector_set_clauses('n', '$props', vector_property_keys)
-            # Execute batch query using UNWIND for better performance over network
-            try:
-                # Create single UNWIND query for the entire batch
-                if self.merge_mode:
-                    unwind_query = f"UNWIND $batch AS row MERGE (n:{label} {{id: row.id}}) SET n += row.props"
-                else:
-                    unwind_query = f"UNWIND $batch AS row CREATE (n:{label}) SET n.id = row.id, n += row.props"
-                if vector_set_clause:
-                    unwind_query = f"{unwind_query} {vector_set_clause}"
-                
-                self._graph_query(
-                    unwind_query,
-                    {'batch': batch_data},
-                    phase=f"nodes:batch:{label}",
+            for label_key, payload in grouped.items():
+                batch_data = payload['rows']
+                if not batch_data:
+                    continue
+                label_pattern = ':'.join(self._escape_cypher_identifier(lbl) for lbl in label_key)
+                label_set_clause = ' '.join(
+                    f"SET n:{self._escape_cypher_identifier(lbl)}" for lbl in label_key
                 )
-                total_loaded += len(batch_data)
-                
-            except Exception as e:
-                print(f"❌ Error loading batch: {e}")
-                print("Falling back to individual queries for this batch...")
-                # Fallback to individual queries if batch fails
-                for row_payload in batch_data:
-                    try:
-                        if self.merge_mode:
-                            fallback_query = f"MERGE (n:{label} {{id: $id}}) SET n += $props"
-                        else:
-                            fallback_query = f"CREATE (n:{label}) SET n.id = $id, n += $props"
-                        if fallback_vector_set_clause:
-                            fallback_query = f"{fallback_query} {fallback_vector_set_clause}"
-                        self._graph_query(
-                            fallback_query,
-                            {'id': row_payload['id'], 'props': row_payload['props']},
-                            phase=f"nodes:fallback-single:{label}",
+                vector_set_clause = self._build_vector_set_clauses('n', 'row.props', payload['vector_keys'])
+                fallback_vector_set_clause = self._build_vector_set_clauses('n', '$props', payload['vector_keys'])
+                try:
+                    if self.merge_mode:
+                        # Merge on id only, then ensure all labels exist on the same node.
+                        unwind_query = (
+                            f"UNWIND $batch AS row "
+                            f"MERGE (n {{id: row.id}}) "
+                            f"{label_set_clause} "
+                            f"SET n += row.props"
                         )
-                        total_loaded += 1
-                    except Exception as e2:
-                        print(f"❌ Error loading node: {e2}")
-                        print(f"Node payload: {row_payload}")
+                    else:
+                        unwind_query = (
+                            f"UNWIND $batch AS row "
+                            f"CREATE (n:{label_pattern}) "
+                            f"SET n.id = row.id, n += row.props"
+                        )
+                    if vector_set_clause:
+                        unwind_query = f"{unwind_query} {vector_set_clause}"
+                    self._graph_query(
+                        unwind_query,
+                        {'batch': batch_data},
+                        phase=f"nodes:batch:{'|'.join(label_key)}",
+                    )
+                    total_loaded += len(batch_data)
+                except Exception as e:
+                    print(f"❌ Error loading batch for labels {label_key}: {e}")
+                    print("Falling back to individual queries for this batch...")
+                    for row_payload in batch_data:
+                        try:
+                            if self.merge_mode:
+                                fallback_query = (
+                                    f"MERGE (n {{id: $id}}) "
+                                    f"{label_set_clause} "
+                                    f"SET n += $props"
+                                )
+                            else:
+                                fallback_query = (
+                                    f"CREATE (n:{label_pattern}) "
+                                    f"SET n.id = $id, n += $props"
+                                )
+                            if fallback_vector_set_clause:
+                                fallback_query = f"{fallback_query} {fallback_vector_set_clause}"
+                            self._graph_query(
+                                fallback_query,
+                                {'id': row_payload['id'], 'props': row_payload['props']},
+                                phase=f"nodes:fallback-single:{'|'.join(label_key)}",
+                            )
+                            total_loaded += 1
+                        except Exception as e2:
+                            print(f"❌ Error loading node: {e2}")
+                            print(f"Node payload: {row_payload}")
             
             batch_end_time = datetime.now()
             batch_duration = batch_end_time - batch_start_time
@@ -887,22 +951,52 @@ class FalkorDBCSVLoader:
         
         end_time = datetime.now()
         duration = end_time - start_time
-        print(f"[{end_time.strftime('%Y-%m-%d %H:%M:%S')}] ✅ Loaded {total_loaded} {label} nodes (Duration: {duration})")
-    
+        print(f"[{end_time.strftime('%Y-%m-%d %H:%M:%S')}] ✅ Loaded {total_loaded} nodes from {filename} (Duration: {duration})")
+
+
+    def _resolve_relationship_type(self, file_path: str, rows: List[Dict[str, Any]]) -> str:
+        """Resolve relationship type from CSV content or sidecar mapping, not only filename."""
+        filename = os.path.basename(file_path)
+        # 1) Prefer explicit type column values
+        for row in rows[:20]:
+            rel_type = (row.get('type') or '').strip()
+            if rel_type:
+                return rel_type
+        # 2) Sidecar written by extractor
+        mapping_path = os.path.join(os.path.dirname(file_path), 'relationship_type_files.json')
+        if os.path.exists(mapping_path):
+            try:
+                with open(mapping_path, 'r', encoding='utf-8') as handle:
+                    mapping = json.load(handle) or {}
+                entry = mapping.get(filename) or {}
+                if entry.get('mapped_type'):
+                    return str(entry['mapped_type'])
+                if entry.get('original_type'):
+                    return str(entry['original_type'])
+            except Exception:
+                pass
+        # 3) Filename fallback
+        return filename.replace('edges_', '').replace('.csv', '')
+
     def load_edges_batch(self, file_path: str, batch_size: int = 5000):
-        """Load edges from CSV file in batches"""
+        """Load edges from CSV file in batches (endpoint match by id; multi-label safe)."""
         start_time = datetime.now()
         print(f"[{start_time.strftime('%Y-%m-%d %H:%M:%S')}] Loading edges from {file_path}...")
-        
-        # Extract relationship type from filename (preserve original case)
-        filename = os.path.basename(file_path)
-        rel_type = filename.replace('edges_', '').replace('.csv', '')
-        relationship_property_types = self.relationship_type_schema.get(rel_type, {})
-        
+
         rows = self.read_csv_file(file_path)
         if not rows:
             return
-        
+
+        rel_type = self._resolve_relationship_type(file_path, rows)
+        rel_type_ident = self._escape_cypher_identifier(rel_type)
+        relationship_property_types = self.relationship_type_schema.get(rel_type, {})
+        # Also try original filename key for schema
+        filename = os.path.basename(file_path)
+        file_key = filename.replace('edges_', '').replace('.csv', '')
+        if not relationship_property_types:
+            relationship_property_types = self.relationship_type_schema.get(file_key, {})
+
+        print(f"  Relationship type: {rel_type}")
         total_loaded = 0
         vector_property_keys = set()
         for property_name, declared_type in relationship_property_types.items():
@@ -913,8 +1007,7 @@ class FalkorDBCSVLoader:
                 parts = property_name.split(':')
                 if len(parts) == 2 and parts[0] == parts[1]:
                     vector_property_keys.add(parts[0])
-        
-        # Process in batches
+
         for i in range(0, len(rows), batch_size):
             batch_start_time = datetime.now()
             batch = rows[i:i + batch_size]
@@ -922,14 +1015,10 @@ class FalkorDBCSVLoader:
             for j, row in enumerate(batch):
                 source_id = row.get('source', '')
                 target_id = row.get('target', '')
-
                 if not source_id or not target_id:
                     continue
 
                 properties = {}
-                source_label = row.get('source_label', '').strip()
-                target_label = row.get('target_label', '').strip()
-
                 for key, value in row.items():
                     if key in ['source', 'target', 'type', 'source_label', 'target_label'] or not value:
                         continue
@@ -938,7 +1027,6 @@ class FalkorDBCSVLoader:
                         parts = key.split(':')
                         if len(parts) == 2 and parts[0] == parts[1]:
                             clean_key = parts[0]
-
                     declared_type = relationship_property_types.get(key) or relationship_property_types.get(clean_key)
                     coerced_value = self._coerce_scalar(value, declared_type, clean_key)
                     properties[clean_key] = coerced_value
@@ -949,23 +1037,15 @@ class FalkorDBCSVLoader:
                         vector_property_keys.add(clean_key)
 
                 if i == 0 and j < 3:
-                    print(f"    Record {j+1}: source_label={source_label}, target_label={target_label}")
-                    if self.merge_mode:
-                        print("    Using MERGE mode for relationships")
-                    else:
-                        print("    Using CREATE mode for relationships")
-
-                source_id_value = self._coerce_identifier(source_id)
-                target_id_value = self._coerce_identifier(target_id)
-                source_label_first = source_label.split(':')[0] if source_label and ':' in source_label else source_label
-                target_label_first = target_label.split(':')[0] if target_label and ':' in target_label else target_label
+                    print(
+                        f"    Record {j+1}: source={source_id}, target={target_id}, "
+                        f"source_label={row.get('source_label','')}, target_label={row.get('target_label','')}"
+                    )
 
                 batch_data.append({
-                    'source_id': source_id_value,
-                    'target_id': target_id_value,
-                    'source_label': source_label_first,
-                    'target_label': target_label_first,
-                    'props': properties
+                    'source_id': self._coerce_identifier(source_id),
+                    'target_id': self._coerce_identifier(target_id),
+                    'props': properties,
                 })
 
             if not batch_data:
@@ -974,43 +1054,25 @@ class FalkorDBCSVLoader:
             vector_set_clause = self._build_vector_set_clauses('r', 'row.props', vector_property_keys)
             fallback_vector_set_clause = self._build_vector_set_clauses('r', '$props', vector_property_keys)
 
-            # Execute batch query using UNWIND for better performance over network
             try:
+                # Always match endpoints by migrated id. This is multi-label safe and avoids
+                # dropping edges when source/target nodes carry multiple labels.
                 if self.merge_mode:
-                    if batch_data[0]['source_label'] and batch_data[0]['target_label']:
-                        unwind_query = (
-                            f"UNWIND $batch AS row "
-                            f"MERGE (a:{batch_data[0]['source_label']} {{id: row.source_id}}) "
-                            f"MERGE (b:{batch_data[0]['target_label']} {{id: row.target_id}}) "
-                            f"MERGE (a)-[r:{rel_type}]->(b) "
-                            f"SET r += row.props"
-                        )
-                    else:
-                        unwind_query = (
-                            f"UNWIND $batch AS row "
-                            f"MERGE (a {{id: row.source_id}}) "
-                            f"MERGE (b {{id: row.target_id}}) "
-                            f"MERGE (a)-[r:{rel_type}]->(b) "
-                            f"SET r += row.props"
-                        )
+                    unwind_query = (
+                        f"UNWIND $batch AS row "
+                        f"MATCH (a {{id: row.source_id}}) "
+                        f"MATCH (b {{id: row.target_id}}) "
+                        f"MERGE (a)-[r:{rel_type_ident}]->(b) "
+                        f"SET r += row.props"
+                    )
                 else:
-                    if batch_data[0]['source_label'] and batch_data[0]['target_label']:
-                        unwind_query = (
-                            f"UNWIND $batch AS row "
-                            f"MATCH (a:{batch_data[0]['source_label']} {{id: row.source_id}}) "
-                            f"MATCH (b:{batch_data[0]['target_label']} {{id: row.target_id}}) "
-                            f"CREATE (a)-[r:{rel_type}]->(b) "
-                            f"SET r += row.props"
-                        )
-                    else:
-                        unwind_query = (
-                            f"UNWIND $batch AS row "
-                            f"MATCH (a {{id: row.source_id}}) "
-                            f"MATCH (b {{id: row.target_id}}) "
-                            f"CREATE (a)-[r:{rel_type}]->(b) "
-                            f"SET r += row.props"
-                        )
-
+                    unwind_query = (
+                        f"UNWIND $batch AS row "
+                        f"MATCH (a {{id: row.source_id}}) "
+                        f"MATCH (b {{id: row.target_id}}) "
+                        f"CREATE (a)-[r:{rel_type_ident}]->(b) "
+                        f"SET r += row.props"
+                    )
                 if vector_set_clause:
                     unwind_query = f"{unwind_query} {vector_set_clause}"
 
@@ -1020,48 +1082,26 @@ class FalkorDBCSVLoader:
                     phase=f"edges:batch:{rel_type}",
                 )
                 total_loaded += len(batch_data)
-
             except Exception as e:
                 print(f"❌ Error loading batch: {e}")
                 print("Falling back to individual queries for this batch...")
-                # Fallback to individual queries if batch fails
                 for row_payload in batch_data:
                     try:
-                        source_label = row_payload.get('source_label')
-                        target_label = row_payload.get('target_label')
                         if self.merge_mode:
-                            if source_label and target_label:
-                                fallback_query = (
-                                    f"MERGE (a:{source_label} {{id: $source_id}}) "
-                                    f"MERGE (b:{target_label} {{id: $target_id}}) "
-                                    f"MERGE (a)-[r:{rel_type}]->(b) "
-                                    f"SET r += $props"
-                                )
-                            else:
-                                fallback_query = (
-                                    f"MERGE (a {{id: $source_id}}) "
-                                    f"MERGE (b {{id: $target_id}}) "
-                                    f"MERGE (a)-[r:{rel_type}]->(b) "
-                                    f"SET r += $props"
-                                )
+                            fallback_query = (
+                                f"MATCH (a {{id: $source_id}}) "
+                                f"MATCH (b {{id: $target_id}}) "
+                                f"MERGE (a)-[r:{rel_type_ident}]->(b) "
+                                f"SET r += $props"
+                            )
                         else:
-                            if source_label and target_label:
-                                fallback_query = (
-                                    f"MATCH (a:{source_label} {{id: $source_id}}), "
-                                    f"(b:{target_label} {{id: $target_id}}) "
-                                    f"CREATE (a)-[r:{rel_type}]->(b) "
-                                    f"SET r += $props"
-                                )
-                            else:
-                                fallback_query = (
-                                    f"MATCH (a {{id: $source_id}}), (b {{id: $target_id}}) "
-                                    f"CREATE (a)-[r:{rel_type}]->(b) "
-                                    f"SET r += $props"
-                                )
-
+                            fallback_query = (
+                                f"MATCH (a {{id: $source_id}}), (b {{id: $target_id}}) "
+                                f"CREATE (a)-[r:{rel_type_ident}]->(b) "
+                                f"SET r += $props"
+                            )
                         if fallback_vector_set_clause:
                             fallback_query = f"{fallback_query} {fallback_vector_set_clause}"
-
                         self._graph_query(
                             fallback_query,
                             {
@@ -1075,15 +1115,15 @@ class FalkorDBCSVLoader:
                     except Exception as e2:
                         print(f"❌ Error loading edge: {e2}")
                         print(f"Edge payload: {row_payload}")
-            
+
             batch_end_time = datetime.now()
             batch_duration = batch_end_time - batch_start_time
             print(f"[{batch_end_time.strftime('%Y-%m-%d %H:%M:%S')}] Batch complete: Loaded {len(batch)} edges (Duration: {batch_duration})")
-        
+
         end_time = datetime.now()
         duration = end_time - start_time
         print(f"[{end_time.strftime('%Y-%m-%d %H:%M:%S')}] ✅ Loaded {total_loaded} {rel_type} relationships (Duration: {duration})")
-    
+
     def load_all_csvs(self, batch_size: int = 5000):
         """Load all CSV files from the csv_output directory"""
         if not os.path.exists(self.csv_dir):

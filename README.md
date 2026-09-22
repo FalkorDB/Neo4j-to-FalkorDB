@@ -2,6 +2,8 @@
 This project migrates data from Neo4j to FalkorDB using standard Cypher and CSV files.
 It supports:
 - nodes and relationships
+- multi-label nodes (exported once with full label set; no per-label duplication)
+- all relationship types (safe Cypher identifiers + filesystem-safe edge filenames)
 - constraints and indexes
 - label/property remapping via config
 - multi-tenant extraction/loading
@@ -78,6 +80,29 @@ MATCH ()-[r]->() RETURN type(r), count(r);
 CALL db.indexes();
 CALL db.constraints();
 ```
+
+Useful parity checks against Neo4j:
+```cypher
+// Node counts should match (multi-label nodes count once)
+MATCH (n) RETURN count(n);
+// Relationship type cardinality should match Neo4j
+MATCH ()-[r]->() RETURN count(DISTINCT type(r)), count(r);
+```
+
+### Multi-label nodes
+Neo4j nodes with multiple labels (for example `:Person:Actor`) are exported **once**.
+The CSV `labels` column stores the full set (`Person:Actor`), and the loader creates a single
+FalkorDB node with all labels. Older behavior wrote the same node into each `nodes_<Label>.csv`,
+which duplicated nodes and broke endpoint matching for many relationship types.
+
+### Relationship types
+Every Neo4j relationship type is extracted (except those listed in `excluded_relationships`).
+Edge files use filesystem-safe names when needed, while the real type is preserved in:
+- the CSV `type` column
+- `relationship_type_files.json`
+
+Edges are loaded by matching endpoint `id` values (not a single source/target label), so
+multi-label endpoints remain connected.
 
 ## Vector migration behavior
 Vector behavior is intentionally deterministic:

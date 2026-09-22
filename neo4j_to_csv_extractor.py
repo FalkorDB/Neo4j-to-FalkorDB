@@ -16,6 +16,35 @@ import sys
 from collections import defaultdict
 
 
+def escape_cypher_ident(name: str) -> str:
+    """Escape a Neo4j/FalkorDB identifier for safe use in Cypher."""
+    safe = str(name).replace('`', '``')
+    return f'`{safe}`'
+
+
+def safe_filename_component(name: str, max_len: int = 120) -> str:
+    """Make a filesystem-safe filename component while remaining unique."""
+    import hashlib
+    import re
+    original = str(name)
+    safe = re.sub(r'[^A-Za-z0-9._-]+', '_', original).strip('._')
+    if not safe:
+        safe = 'item'
+    if safe != original or len(safe) > max_len:
+        digest = hashlib.sha1(original.encode('utf-8')).hexdigest()[:10]
+        safe = f'{safe[:max_len]}_{digest}'
+    return safe
+
+
+def labels_to_file_key(labels: List[str]) -> str:
+    """Stable file key for a multi-label set."""
+    normalized = [str(label) for label in labels if label]
+    if not normalized:
+        return 'Unknown'
+    return '__'.join(sorted(normalized))
+
+
+
 class Neo4jToCSVExtractor:
     def __init__(self, uri: str, username: str, password: str, database: str = "neo4j", config_file: Optional[str] = None, 
                  tenant_mode: Optional[str] = None, tenant_filter_key: Optional[str] = None):
@@ -313,7 +342,7 @@ class Neo4jToCSVExtractor:
                 for label in node_labels:
                     try:
                         query = f"""
-                        MATCH (n:{label})
+                        MATCH (n:{escape_cypher_ident(label)})
                         RETURN n
                         LIMIT {sample_size}
                         """
@@ -340,7 +369,7 @@ class Neo4jToCSVExtractor:
                 for rel_type in rel_types:
                     try:
                         query = f"""
-                        MATCH ()-[r:{rel_type}]->()
+                        MATCH ()-[r:{escape_cypher_ident(rel_type)}]->()
                         RETURN r
                         LIMIT {sample_size}
                         """
@@ -413,7 +442,7 @@ class Neo4jToCSVExtractor:
         with self.driver.session(database=self.database) as session:
             # Get a sample of nodes to determine properties
             query = f"""
-            MATCH (n:{label})
+            MATCH (n:{escape_cypher_ident(label)})
             WITH n LIMIT 1000
             UNWIND keys(n) AS key
             RETURN DISTINCT key
@@ -428,7 +457,7 @@ class Neo4jToCSVExtractor:
         """Get all properties for relationships of a specific type"""
         with self.driver.session(database=self.database) as session:
             query = f"""
-            MATCH ()-[r:{rel_type}]->()
+            MATCH ()-[r:{escape_cypher_ident(rel_type)}]->()
             WITH r LIMIT 1000
             UNWIND keys(r) AS key
             RETURN DISTINCT key
@@ -725,141 +754,292 @@ class Neo4jToCSVExtractor:
         print(f"Generated FalkorDB index creation script: {script_filename}")
         return script_filename
     
-    def extract_nodes_by_label(self, label: str, batch_size: int = 1000, tenant: Optional[str] = None) -> str:
-        """Extract all nodes with a specific label to CSV
-        
-        Args:
-            label: The node label to extract
-            batch_size: Number of nodes to process per batch
-            tenant: Optional tenant identifier for multi-tenant mode
+
+    def _map_node_property_name(self, labels: List[str], prop: str) -> str:
+        """Map a property name using the first matching label-specific mapping."""
+        for label in labels:
+            mapped = self.config.get('property_mappings', {}).get(label, {}).get(prop)
+            if mapped:
+                return mapped
+        return prop
+
+    def _node_transformation(self, labels: List[str], prop: str) -> Optional[Dict[str, Any]]:
+        for label in labels:
+            transformation = self.config.get('data_transformations', {}).get(label, {}).get(prop)
+            if transformation:
+                return transformation
+        return None
+
+    def _is_vector_node_property_any(self, labels: List[str], property_name: str) -> bool:
+        return any(self._is_vector_node_property(label, property_name) for label in labels)
+
+    def _properties_for_label_set(self, labels: List[str]) -> List[str]:
+        """Union of properties across all labels on a multi-label node."""
+        props: Set[str] = set()
+        for label in labels:
+            props |= set(self.get_node_properties(label))
+            props |= set(self.vector_node_properties.get(label, set()))
+        # Apply exclusions from every label
+        excluded = set()
+        for label in labels:
+            excluded |= set(self.config.get('excluded_properties', {}).get(label, []))
+        if self.tenant_mode == 'property' and self.tenant_filter_key:
+            excluded.add(self.tenant_filter_key)
+        return sorted(prop for prop in props if prop not in excluded)
+
+    def extract_unique_nodes(self, batch_size: int = 1000, tenant: Optional[str] = None) -> List[str]:
+        """Extract each Neo4j node exactly once, preserving the full multi-label set.
+
+        Multi-label nodes previously were emitted once per label (nodes_A.csv and
+        nodes_B.csv), which duplicated nodes in FalkorDB. This path writes one row
+        per node id, with labels stored as a colon-separated list.
         """
         tenant_info = f" (tenant: {tenant})" if tenant else ""
+        print(f"Extracting unique nodes with full label sets{tenant_info}")
+
+        excluded_labels = set(self.config.get('excluded_labels', []))
+        output_dir = self._get_tenant_dir(tenant) if tenant else self.output_dir
+        os.makedirs(output_dir, exist_ok=True)
+
+        # label_key -> {path, handle, writer, properties, count}
+        writers: Dict[str, Dict[str, Any]] = {}
+        seen_ids: Set[Any] = set()
+        csv_files: List[str] = []
+        total_count = 0
+        skipped_duplicate = 0
+        skipped_excluded = 0
+
+        def get_writer(label_list: List[str]):
+            key = labels_to_file_key(label_list)
+            if key in writers:
+                return writers[key]
+            properties = self._properties_for_label_set(label_list)
+            mapped_properties = []
+            for prop in properties:
+                mapped_prop = self._map_node_property_name(label_list, prop)
+                mapped_properties.append(mapped_prop)
+                # Record vector/type metadata under each concrete label for schema consumers
+                for label in label_list:
+                    if self._is_vector_node_property(label, prop):
+                        self._record_explicit_property_type(
+                            self.node_property_types[label], mapped_prop, 'vector'
+                        )
+            file_key = safe_filename_component(key)
+            csv_filename = os.path.join(output_dir, f"nodes_{file_key}.csv")
+            handle = open(csv_filename, 'w', newline='', encoding='utf-8')
+            headers = ['id', 'labels'] + mapped_properties
+            writer = csv.DictWriter(handle, fieldnames=headers, extrasaction='ignore')
+            writer.writeheader()
+            entry = {
+                'path': csv_filename,
+                'handle': handle,
+                'writer': writer,
+                'properties': properties,
+                'mapped_properties': mapped_properties,
+                'labels': label_list,
+                'count': 0,
+            }
+            writers[key] = entry
+            csv_files.append(csv_filename)
+            return entry
+
+        try:
+            skip = 0
+            with self.driver.session(database=self.database) as session:
+                while True:
+                    tenant_filter = self._get_tenant_filter_clause(tenant)
+                    # For label-based tenancy, restrict to nodes carrying the tenant label.
+                    if tenant and self.tenant_mode == 'label' and self.tenant_filter_key:
+                        match_clause = f"MATCH (n:{escape_cypher_ident(self.tenant_filter_key)})"
+                        where_clause = tenant_filter
+                    else:
+                        match_clause = "MATCH (n)"
+                        where_clause = tenant_filter
+
+                    query = f"""
+                    {match_clause}
+                    {where_clause}
+                    RETURN id(n) as node_id, labels(n) as labels, n
+                    ORDER BY id(n)
+                    SKIP {skip} LIMIT {batch_size}
+                    """
+                    result = session.run(query)
+                    records = list(result)
+                    if not records:
+                        break
+
+                    for record in records:
+                        node_id = record['node_id']
+                        if node_id in seen_ids:
+                            skipped_duplicate += 1
+                            continue
+                        seen_ids.add(node_id)
+
+                        raw_labels = [str(lbl) for lbl in (record['labels'] or [])]
+                        label_list = [lbl for lbl in raw_labels if lbl not in excluded_labels]
+                        # Apply label mappings while preserving multi-label cardinality.
+                        mapped_labels = []
+                        for lbl in label_list:
+                            mapped_labels.append(self.config.get('label_mappings', {}).get(lbl, lbl))
+                        # De-dupe while preserving order
+                        deduped = []
+                        for lbl in mapped_labels:
+                            if lbl not in deduped:
+                                deduped.append(lbl)
+                        label_list = deduped
+                        if not label_list:
+                            skipped_excluded += 1
+                            continue
+
+                        entry = get_writer(label_list)
+                        node_data = dict(record['n'])
+                        row = {
+                            'id': node_id,
+                            'labels': ':'.join(label_list),
+                        }
+                        for prop in entry['properties']:
+                            value = node_data.get(prop, '')
+                            if isinstance(value, list):
+                                value = ';'.join(str(v) for v in value)
+                            mapped_prop = self._map_node_property_name(label_list, prop)
+                            transformation = self._node_transformation(label_list, prop)
+                            if transformation:
+                                pre = value
+                                value = self._apply_transformation(value, transformation)
+                                if pre != value:
+                                    print(f"  🔄 Transformed {label_list}.{prop}: '{pre}' -> '{value}'")
+                            if self._is_vector_node_property_any(label_list, prop):
+                                for label in label_list:
+                                    self._record_explicit_property_type(
+                                        self.node_property_types[label], mapped_prop, 'vector'
+                                    )
+                            else:
+                                for label in label_list:
+                                    self._record_property_type(
+                                        self.node_property_types[label], mapped_prop, value
+                                    )
+                            row[mapped_prop] = str(value) if value is not None else ''
+
+                        entry['writer'].writerow(row)
+                        entry['count'] += 1
+                        total_count += 1
+
+                    skip += batch_size
+                    print(f"  Processed {total_count} unique nodes...")
+        finally:
+            for entry in writers.values():
+                entry['handle'].close()
+                print(f"  Exported {entry['count']} nodes to {entry['path']}")
+
+        print(
+            f"  Unique node export complete: {total_count} nodes, "
+            f"{len(csv_files)} file(s), skipped_duplicates={skipped_duplicate}, "
+            f"skipped_excluded={skipped_excluded}"
+        )
+        return csv_files
+
+    def extract_nodes_by_label(self, label: str, batch_size: int = 1000, tenant: Optional[str] = None) -> str:
+        """Deprecated single-label export path.
+
+        Kept for compatibility, but multi-label safe extraction should use
+        extract_unique_nodes/extract_all_nodes which emit each node once.
+        """
+        print(
+            f"⚠️ extract_nodes_by_label({label}) is legacy and can duplicate multi-label nodes. "
+            "Prefer extract_all_nodes()/extract_unique_nodes()."
+        )
+        # Fall back to unique extraction filtered by label presence in post is complex;
+        # keep previous behavior only when explicitly requested.
+        tenant_info = f" (tenant: {tenant})" if tenant else ""
         print(f"Extracting nodes with label: {label}{tenant_info}")
-        
-        # Get properties for this label
         properties = sorted(list(self.get_node_properties(label)))
         hinted_vector_props = sorted(self.vector_node_properties.get(label, set()))
         for vector_prop in hinted_vector_props:
             if vector_prop not in properties:
                 properties.append(vector_prop)
         properties = sorted(properties)
-        
-        # Filter out tenant property if in multi-tenant mode
         if tenant and self.tenant_mode == 'property' and self.tenant_filter_key:
             properties = [p for p in properties if p != self.tenant_filter_key]
-        
-        # Determine output directory and filename
         output_dir = self._get_tenant_dir(tenant) if tenant else self.output_dir
-        csv_filename = os.path.join(output_dir, f"nodes_{label}.csv")
-        
+        file_key = safe_filename_component(label)
+        csv_filename = os.path.join(output_dir, f"nodes_{file_key}.csv")
         with open(csv_filename, 'w', newline='', encoding='utf-8') as csvfile:
-            # Map property names for headers
             mapped_properties = []
             for prop in properties:
                 mapped_prop = self.config['property_mappings'].get(label, {}).get(prop, prop)
                 mapped_properties.append(mapped_prop)
                 if self._is_vector_node_property(label, prop):
                     self._record_explicit_property_type(
-                        self.node_property_types[label],
-                        mapped_prop,
-                        'vector',
+                        self.node_property_types[label], mapped_prop, 'vector'
                     )
-            
-            # CSV headers: id, labels, and all mapped properties
             headers = ['id', 'labels'] + mapped_properties
             writer = csv.DictWriter(csvfile, fieldnames=headers)
             writer.writeheader()
-            
-            # Extract nodes in batches
             skip = 0
             total_count = 0
-            
             with self.driver.session(database=self.database) as session:
                 while True:
-                    # Build query with tenant filtering
                     tenant_filter = self._get_tenant_filter_clause(tenant)
+                    label_ident = escape_cypher_ident(label)
                     query = f"""
-                    MATCH (n:{label})
+                    MATCH (n:{label_ident})
                     {tenant_filter}
                     RETURN id(n) as node_id, labels(n) as labels, n
+                    ORDER BY id(n)
                     SKIP {skip} LIMIT {batch_size}
                     """
-                    
                     result = session.run(query)
                     records = list(result)
-                    
                     if not records:
                         break
-                    
                     for record in records:
                         node_data = dict(record['n'])
+                        raw_labels = [str(lbl) for lbl in (record['labels'] or [])]
+                        mapped_labels = [
+                            self.config.get('label_mappings', {}).get(lbl, lbl) for lbl in raw_labels
+                        ]
                         row = {
                             'id': record['node_id'],
-                            'labels': ':'.join(record['labels'])
+                            'labels': ':'.join(mapped_labels) if mapped_labels else label,
                         }
-                        
-                        # Add properties
                         for prop in properties:
                             value = node_data.get(prop, '')
-                            # Handle list/array properties
                             if isinstance(value, list):
                                 value = ';'.join(str(v) for v in value)
-                            
-                            # Map properties using the config
                             mapped_prop = self.config['property_mappings'].get(label, {}).get(prop, prop)
-                            
-                            # Transform data if necessary
                             transformation = self.config['data_transformations'].get(label, {}).get(prop)
                             if transformation:
-                                pre_transform_value = value
                                 value = self._apply_transformation(value, transformation)
-                                if pre_transform_value != value:
-                                    print(f"  🔄 Transformed {label}.{prop}: '{pre_transform_value}' -> '{value}'")
                             if self._is_vector_node_property(label, prop):
                                 self._record_explicit_property_type(
-                                    self.node_property_types[label],
-                                    mapped_prop,
-                                    'vector',
+                                    self.node_property_types[label], mapped_prop, 'vector'
                                 )
                             else:
                                 self._record_property_type(self.node_property_types[label], mapped_prop, value)
-                            
                             row[mapped_prop] = str(value) if value is not None else ''
-                        
                         writer.writerow(row)
                         total_count += 1
-                    
                     skip += batch_size
                     print(f"  Processed {total_count} nodes...")
-        
         print(f"  Exported {total_count} nodes to {csv_filename}")
         return csv_filename
-    
+
     def extract_all_nodes(self, batch_size: int = 1000) -> List[str]:
-        """Extract all nodes grouped by label"""
+        """Extract all nodes once each, preserving multi-label membership."""
         labels = self.get_node_labels()
-        csv_files = []
-        
         print(f"Found {len(labels)} node labels: {labels}")
-        
-        # If multi-tenant mode, extract nodes for each tenant separately
+        print("Using unique multi-label node extraction (no per-label duplication)")
+
         if self.tenant_mode and self.tenants:
             print(f"\n📦 Extracting nodes in multi-tenant mode ({len(self.tenants)} tenant(s))")
+            csv_files: List[str] = []
             for tenant in self.tenants:
                 print(f"\n--- Processing tenant: {tenant} ---")
-                for label in labels:
-                    # Skip the tenant label itself if using label-based filtering
-                    if self.tenant_mode == 'label' and label == self.tenant_filter_key:
-                        continue
-                    csv_file = self.extract_nodes_by_label(label, batch_size, tenant)
-                    csv_files.append(csv_file)
-        else:
-            for label in labels:
-                csv_file = self.extract_nodes_by_label(label, batch_size)
-                csv_files.append(csv_file)
-        
-        return csv_files
-    
+                csv_files.extend(self.extract_unique_nodes(batch_size, tenant))
+            return csv_files
+
+        return self.extract_unique_nodes(batch_size, None)
+
     def _apply_transformation(self, value: Any, transformation: Dict[str, Any]) -> Any:
         """Apply data transformation based on the configuration"""
         if transformation['type'] == 'date_format':
@@ -915,9 +1095,10 @@ class Neo4jToCSVExtractor:
         
         return value_str
 
+
     def extract_relationships_by_type(self, rel_type: str, batch_size: int = 1000, tenant: Optional[str] = None) -> str:
         """Extract all relationships of a specific type to CSV
-        
+
         Args:
             rel_type: The relationship type to extract
             batch_size: Number of relationships to process per batch
@@ -927,7 +1108,7 @@ class Neo4jToCSVExtractor:
         mapped_rel_type = self.config['relationship_mappings'].get(rel_type, rel_type)
         tenant_info = f" (tenant: {tenant})" if tenant else ""
         print(f"Extracting relationships of type: {mapped_rel_type}{tenant_info}")
-        
+
         # Get properties for this relationship type
         properties = sorted(list(self.get_relationship_properties(rel_type)))
         hinted_vector_props = sorted(self.vector_relationship_properties.get(rel_type, set()))
@@ -935,15 +1116,32 @@ class Neo4jToCSVExtractor:
             if vector_prop not in properties:
                 properties.append(vector_prop)
         properties = sorted(properties)
-        
+
         # Filter out tenant property if in multi-tenant mode
         if tenant and self.tenant_mode == 'property' and self.tenant_filter_key:
             properties = [p for p in properties if p != self.tenant_filter_key]
-        
-        # Determine output directory and filename
+
+        # Determine output directory and filename (filesystem-safe, type preserved in CSV)
         output_dir = self._get_tenant_dir(tenant) if tenant else self.output_dir
-        csv_filename = os.path.join(output_dir, f"edges_{rel_type}.csv")
-        
+        file_key = safe_filename_component(mapped_rel_type)
+        csv_filename = os.path.join(output_dir, f"edges_{file_key}.csv")
+
+        # Track filename -> original/mapped type for loader consumers
+        mapping_path = os.path.join(output_dir, 'relationship_type_files.json')
+        type_file_map = {}
+        if os.path.exists(mapping_path):
+            try:
+                with open(mapping_path, 'r', encoding='utf-8') as mf:
+                    type_file_map = json.load(mf) or {}
+            except Exception:
+                type_file_map = {}
+        type_file_map[os.path.basename(csv_filename)] = {
+            'original_type': rel_type,
+            'mapped_type': mapped_rel_type,
+        }
+        with open(mapping_path, 'w', encoding='utf-8') as mf:
+            json.dump(type_file_map, mf, indent=2, ensure_ascii=False)
+
         with open(csv_filename, 'w', newline='', encoding='utf-8') as csvfile:
             # Map property names for headers
             mapped_properties = []
@@ -952,20 +1150,22 @@ class Neo4jToCSVExtractor:
                 mapped_properties.append(mapped_prop)
                 if self._is_vector_relationship_property(rel_type, prop):
                     self._record_explicit_property_type(
-                        self.relationship_property_types[rel_type],
+                        self.relationship_property_types[mapped_rel_type],
                         mapped_prop,
                         'vector',
                     )
-            
+
             # CSV headers: source, target, type, and all mapped properties
+            # Keep full multi-label endpoint labels for diagnostics; loader matches by id.
             headers = ['source', 'source_label', 'target', 'target_label', 'type'] + mapped_properties
             writer = csv.DictWriter(csvfile, fieldnames=headers)
             writer.writeheader()
-            
+
             # Extract relationships in batches
             skip = 0
             total_count = 0
-            
+            rel_ident = escape_cypher_ident(rel_type)
+
             with self.driver.session(database=self.database) as session:
                 while True:
                     # Build query with tenant filtering
@@ -974,60 +1174,77 @@ class Neo4jToCSVExtractor:
                         tenant_filter = f"WHERE a.{self.tenant_filter_key} = '{safe_tenant}' AND b.{self.tenant_filter_key} = '{safe_tenant}'"
                     else:
                         tenant_filter = ""
-                    
+
                     query = f"""
-                    MATCH (a)-[r:{rel_type}]->(b)
+                    MATCH (a)-[r:{rel_ident}]->(b)
                     {tenant_filter}
-                    RETURN id(a) as source_id, labels(a) as source_label, id(b) as target_id, labels(b) as target_label, type(r) as rel_type, r
+                    RETURN id(a) as source_id, labels(a) as source_label,
+                           id(b) as target_id, labels(b) as target_label,
+                           type(r) as rel_type, r
+                    ORDER BY id(r)
                     SKIP {skip} LIMIT {batch_size}
                     """
-                    
-                    result = session.run(query)
-                    records = list(result)
-                    
+
+                    try:
+                        result = session.run(query)
+                        records = list(result)
+                    except Exception as e:
+                        print(f"  ❌ Failed extracting relationship type '{rel_type}': {e}")
+                        raise
+
                     if not records:
                         break
-                    
+
                     for record in records:
                         rel_data = dict(record['r'])
+                        source_labels = [str(x) for x in (record['source_label'] or [])]
+                        target_labels = [str(x) for x in (record['target_label'] or [])]
+                        # Apply label mappings for endpoint label metadata
+                        source_labels = [
+                            self.config.get('label_mappings', {}).get(lbl, lbl) for lbl in source_labels
+                        ]
+                        target_labels = [
+                            self.config.get('label_mappings', {}).get(lbl, lbl) for lbl in target_labels
+                        ]
                         row = {
                             'source': record['source_id'],
-                            'source_label': ':'.join(record['source_label']),
+                            'source_label': ':'.join(source_labels),
                             'target': record['target_id'],
-                            'target_label': ':'.join(record['target_label']),
-                            'type': record['rel_type']
+                            'target_label': ':'.join(target_labels),
+                            'type': mapped_rel_type,
                         }
-                        
+
                         # Add properties
                         for prop in properties:
                             value = rel_data.get(prop, '')
                             # Handle list/array properties
                             if isinstance(value, list):
                                 value = ';'.join(str(v) for v in value)
-                            
+
                             # Map relationship properties using the config
                             mapped_prop = self.config['relationship_property_mappings'].get(rel_type, {}).get(prop, prop)
-                            
-                            # Transform data if necessary (could add transformation for relationships too)
+
                             if self._is_vector_relationship_property(rel_type, prop):
                                 self._record_explicit_property_type(
-                                    self.relationship_property_types[rel_type],
+                                    self.relationship_property_types[mapped_rel_type],
                                     mapped_prop,
                                     'vector',
                                 )
                             else:
-                                self._record_property_type(self.relationship_property_types[rel_type], mapped_prop, value)
+                                self._record_property_type(
+                                    self.relationship_property_types[mapped_rel_type], mapped_prop, value
+                                )
                             row[mapped_prop] = str(value) if value is not None else ''
-                        
+
                         writer.writerow(row)
                         total_count += 1
-                    
+
                     skip += batch_size
                     print(f"  Processed {total_count} relationships...")
-        
+
         print(f"  Exported {total_count} relationships to {csv_filename}")
         return csv_filename
-    
+
     def extract_all_relationships(self, batch_size: int = 1000) -> List[str]:
         """Extract all relationships grouped by type"""
         rel_types = self.get_relationship_types()
@@ -1061,12 +1278,16 @@ class Neo4jToCSVExtractor:
             # Load nodes
             f.write("// Load Nodes\n")
             for node_file in node_files:
-                label = os.path.basename(node_file).replace('nodes_', '').replace('.csv', '')
+                # Labels come from the CSV "labels" column (supports multi-label nodes).
                 f.write(f"""
+// {os.path.basename(node_file)}
+// Multi-label aware load: labels column is colon-separated (e.g. Person:Actor)
 LOAD CSV WITH HEADERS FROM 'file:///{os.path.basename(node_file)}' AS row
-MERGE (n:{label} {{id: toInteger(row.id)}})
+MERGE (n {{id: toInteger(row.id)}})
 SET n += row
-REMOVE n.id, n.labels;
+REMOVE n.labels;
+// NOTE: FalkorDB/Cypher loaders that support dynamic labels should SET labels from row.labels.
+// The Python falkordb_csv_loader.py applies multi-labels directly during import.
 
 """)
             
@@ -1081,13 +1302,14 @@ REMOVE n.id, n.labels;
                         reader = csv.DictReader(csvfile)
                         first_row = next(reader, None)
                         if first_row and 'source_label' in first_row and 'target_label' in first_row:
-                            source_label = first_row['source_label'].split(':')[0]  # Take first label if multiple
-                            target_label = first_row['target_label'].split(':')[0]  # Take first label if multiple
+                            source_label = first_row.get('source_label', '')
+                            target_label = first_row.get('target_label', '')
                             
                             f.write(f"""
 LOAD CSV WITH HEADERS FROM 'file:///{os.path.basename(edge_file)}' AS row
-MATCH (a:{source_label} {{id: toInteger(row.source)}})
-MATCH (b:{target_label} {{id: toInteger(row.target)}})
+// Match endpoints by stable migrated id (multi-label safe)
+MATCH (a {{id: toInteger(row.source)}})
+MATCH (b {{id: toInteger(row.target)}})
 MERGE (a)-[r:{rel_type}]->(b)
 SET r += row
 REMOVE r.source, r.source_label, r.target, r.target_label, r.type;
