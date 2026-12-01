@@ -1,0 +1,26 @@
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Local extract artifacts (tenant runs, indexes dump, etc.)
+# Sample movies CSVs under csv_output/ may still be tracked intentionally.
+csv_output/tenant_*/
+csv_output/constraints.csv
+csv_output/indexes.csv
+csv_output/property_types.json
+csv_output/create_indexes_falkordb.cypher
+csv_output/relationship_type_files.json
+
+# Misc local notes
+tenant
